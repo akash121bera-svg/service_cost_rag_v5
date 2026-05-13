@@ -3,11 +3,13 @@ import pandas as pd
 import re
 import os
 import requests
+from typing import Optional
 from dotenv import load_dotenv
 from engine.category_selector import get_shipment_category
 from engine.uploaded_costs import (
     SERVICE_RATE_NAMES,
     build_comparison_factor_rows,
+    build_costing_engine_chunks,
     calculate_uploaded_costs,
     find_vendor_matches,
     get_answer_quantity,
@@ -20,180 +22,57 @@ from rag.pipeline import (
     pdf_to_chunks,
     retrieve_uploaded_context,
 )
+from config.constants import (
+    TAVILY_SEARCH_URL,
+    TAVILY_SEARCH_LIMIT_PER_SESSION,
+    SERVICE_COST_TERMS,
+    WEB_SEARCH_TERMS,
+    SERVICE_EXPLAIN_TERMS,
+    SERVICE_CATEGORY_TERMS,
+    VENDOR_DISCOVERY_TERMS,
+    STRUCTURED_ANSWER_TERMS,
+    VENDOR_SUPPLIER_TERMS,
+    SPECIFIC_RATE_TERMS,
+    AVAILABLE_VENDOR_TERMS,
+    REASON_TERMS,
+    COMPARISON_FACTOR_TERMS,
+    COMPARE_OPTION_TERMS,
+    BEST_CHEAPEST_TERMS,
+)
 
 load_dotenv()
 
-TAVILY_SEARCH_URL = "https://api.tavily.com/search"
-TAVILY_SEARCH_LIMIT_PER_SESSION = 5
 
-# Guardrail vocabulary: questions must stay inside service-costing work.
-SERVICE_COST_TERMS = [
-    "service cost",
-    "costing",
-    "cost",
-    "vendor",
-    "vendors",
-    "supplier",
-    "suppliers",
-    "quotation",
-    "rate",
-    "rates",
-    "packaging",
-    "sterilization",
-    "logistics",
-    "quality",
-    "warehousing",
-    "warehouse",
-    "shipment",
-    "medical device",
-    "healthcare equipment",
-    "inspection",
-    "audit",
-    "documentation",
-    "inventory",
-    "distributor",
-    "compare",
-    "comparison",
-    "best",
-    "better",
-    "cheapest",
-    "lowest",
-    "option",
-    "factor",
-    "factors",
-]
+# =============================================================================
+# VALIDATION FUNCTIONS
+# =============================================================================
 
-# Web search is reserved for live vendor discovery, contacts, and benchmarks.
-WEB_SEARCH_TERMS = [
-    "near",
-    "near to",
-    "near me",
-    "nearby",
-    "around",
-    "top 5",
-    "find vendors",
-    "find vendor",
-    "search web",
-    "market rate",
-    "benchmark",
-    "reasonable",
-    "contact",
-    "phone",
-    "mobile",
-    "reliability",
-    "reliable",
-    "trusted",
-    "trustworthy",
-]
-
-SERVICE_EXPLAIN_TERMS = [
-    "what is",
-    "explain",
-    "understand",
-    "meaning",
-    "difference between",
-]
-
-# Service categories used for validation and Tavily query shaping.
-SERVICE_CATEGORY_TERMS = [
-    "packaging",
-    "sterilization",
-    "logistics",
-    "quality",
-    "warehousing",
-    "warehouse",
-    "inspection",
-    "audit",
-    "documentation",
-    "medical device",
-    "healthcare equipment",
-    "shipment",
-]
-
-# Terms that imply a live vendor/supplier search may be needed.
-VENDOR_DISCOVERY_TERMS = [
-    "near",
-    "near to",
-    "near me",
-    "nearby",
-    "around",
-    "top 5",
-    "find vendors",
-    "find vendor",
-    "contact",
-    "phone",
-    "mobile",
-    "reliability",
-    "reliable",
-    "trusted",
-    "trustworthy",
-]
-
-
-# Local structured answers should beat Gemini when CSV logic is exact.
-STRUCTURED_ANSWER_TERMS = [
-    "available vendor",
-    "available vendors",
-    "vendor available",
-    "vendors available",
-    "all vendor",
-    "all vendors",
-    "list vendor",
-    "list vendors",
-    "who is",
-    "who are",
-    "why",
-    "reason",
-    "better",
-    "best",
-    "cheapest",
-    "lowest",
-    "option",
-    "compare",
-    "comparison",
-    "factor",
-    "factors",
-    "packaging",
-    "sterilization",
-    "logistics",
-    "quality",
-    "warehousing",
-]
-
-
-def is_service_cost_question(question):
-
+def is_service_cost_question(question: str) -> bool:
+    """Check if question is within service-costing domain."""
     question_lower = question.lower()
-
     return any(term in question_lower for term in SERVICE_COST_TERMS)
 
 
-def is_vendor_discovery_question(question):
-
+def is_vendor_discovery_question(question: str) -> bool:
+    """Check if question requires vendor/supplier discovery."""
     question_lower = question.lower()
-
     return any(term in question_lower for term in VENDOR_DISCOVERY_TERMS)
 
 
-def has_vendor_or_supplier_term(question):
-
+def has_vendor_or_supplier_term(question: str) -> bool:
+    """Check if question contains vendor/supplier terminology."""
     question_lower = question.lower()
-
-    return any(
-        term in question_lower
-        for term in ["vendor", "vendors", "supplier", "suppliers", "distributor"]
-    )
+    return any(term in question_lower for term in VENDOR_SUPPLIER_TERMS)
 
 
-def has_service_category(question):
-
+def has_service_category(question: str) -> bool:
+    """Check if question mentions a service category."""
     question_lower = question.lower()
-
     return any(term in question_lower for term in SERVICE_CATEGORY_TERMS)
 
 
-def has_location_hint(question):
-
+def has_location_hint(question: str) -> bool:
+    """Check if question contains location information."""
     question_lower = question.lower()
 
     if "near me" in question_lower:
@@ -210,13 +89,13 @@ def has_location_hint(question):
     return has_pin_code or has_near_location
 
 
-def is_location_vendor_search(question):
-
+def is_location_vendor_search(question: str) -> bool:
+    """Check if question is a location-based vendor search."""
     return has_vendor_or_supplier_term(question) and has_location_hint(question)
 
 
-def validate_web_search_question(question):
-
+def validate_web_search_question(question: str) -> Optional[str]:
+    """Validate question has required elements for web search."""
     if not is_vendor_discovery_question(question):
         return None
 
@@ -234,32 +113,40 @@ def validate_web_search_question(question):
     return None
 
 
-def should_use_web_search(question):
+# =============================================================================
+# DECISION FUNCTIONS
+# =============================================================================
 
-    question_lower = question.lower()
-
+def should_use_web_search(question: str) -> bool:
+    """Determine if web search is needed for this question."""
     if not is_service_cost_question(question):
         return False
+
+    question_lower = question.lower()
 
     needs_search = any(term in question_lower for term in WEB_SEARCH_TERMS)
     needs_explanation = any(term in question_lower for term in SERVICE_EXPLAIN_TERMS)
     needs_location_vendor_search = is_location_vendor_search(question)
     asks_specific_uploaded_rate = any(
         term in question_lower
-        for term in ["packaging cost", "sterilization cost", "logistics cost", "quality cost", "warehousing cost"]
+        for term in SPECIFIC_RATE_TERMS
     )
 
     return needs_location_vendor_search or needs_search or (needs_explanation and not asks_specific_uploaded_rate)
 
 
-def should_use_structured_answer(question):
+def should_use_structured_answer(question: str) -> bool:
+    """Determine if structured CSV answer should be used."""
     question_lower = question.lower()
-
     return any(term in question_lower for term in STRUCTURED_ANSWER_TERMS)
 
 
-def search_tavily(question, max_results=5):
+# =============================================================================
+# SEARCH FUNCTIONS
+# =============================================================================
 
+def search_tavily(question: str, max_results: int = 5) -> list[dict]:
+    """Search Tavily API for relevant results."""
     api_key = os.getenv("TAVILY_API_KEY")
 
     if not api_key:
@@ -286,12 +173,15 @@ def search_tavily(question, max_results=5):
     st.session_state["tavily_search_count"] = tavily_search_count + 1
 
     data = response.json()
-
     return data.get("results", [])
 
 
-def extract_phone_numbers(text):
+# =============================================================================
+# EXTRACTION FUNCTIONS
+# =============================================================================
 
+def extract_phone_numbers(text: str) -> str:
+    """Extract phone numbers from text."""
     phone_pattern = r"(?:\+?\d[\d\s().-]{7,}\d)"
     matches = re.findall(phone_pattern, text)
 
@@ -307,8 +197,8 @@ def extract_phone_numbers(text):
     return ", ".join(cleaned_matches)
 
 
-def get_source_reliability(result):
-
+def get_source_reliability(result: dict) -> str:
+    """Determine reliability of search result source."""
     url = result.get("url", "").lower()
     score = result.get("score")
 
@@ -324,8 +214,8 @@ def get_source_reliability(result):
     return "Medium: verify directly with vendor"
 
 
-def extract_location_hint(question):
-
+def extract_location_hint(question: str) -> str:
+    """Extract location hint from question."""
     pin_code_match = re.search(r"\b\d{5,6}\b", question)
 
     if pin_code_match:
@@ -342,8 +232,12 @@ def extract_location_hint(question):
     return ""
 
 
-def get_requested_service_terms(question):
+# =============================================================================
+# QUERY BUILDING FUNCTIONS
+# =============================================================================
 
+def get_requested_service_terms(question: str) -> str:
+    """Extract service category terms from question."""
     question_lower = question.lower()
     matched_terms = [
         term
@@ -357,8 +251,8 @@ def get_requested_service_terms(question):
     return "packaging sterilization logistics quality warehousing quotation rates"
 
 
-def build_service_vendor_search_query(question):
-
+def build_service_vendor_search_query(question: str) -> str:
+    """Build optimized search query for Tavily."""
     location = extract_location_hint(question)
     service_terms = get_requested_service_terms(question)
     location_text = f" near {location}" if location else ""
@@ -369,8 +263,8 @@ def build_service_vendor_search_query(question):
     )
 
 
-def is_service_related_search_result(result):
-
+def is_service_related_search_result(result: dict) -> bool:
+    """Filter search results for service-related content."""
     result_text = " ".join(
         [
             result.get("title", ""),
@@ -410,8 +304,12 @@ def is_service_related_search_result(result):
     return has_service_marker and not has_unrelated_marker
 
 
-def build_web_answer(question):
+# =============================================================================
+# ANSWER BUILDING FUNCTIONS
+# =============================================================================
 
+def build_web_answer(question: str) -> tuple[str, list[dict]]:
+    """Build answer from web search results."""
     search_query = build_service_vendor_search_query(question)
     results = search_tavily(search_query)
 
@@ -460,8 +358,144 @@ def build_web_answer(question):
     return answer, table_rows
 
 
-def build_structured_answer(question, csv_dataframes, quantity):
+def _list_available_vendors(csv_dataframes: list) -> tuple[str, list[dict]]:
+    """List all available vendors from uploaded CSV files."""
+    vendor_names = [get_vendor_name(file_name) for file_name, _ in csv_dataframes]
+    answer = "Available vendors are: " + ", ".join(vendor_names) + "."
 
+    return answer, [
+        {
+            "vendor": get_vendor_name(file_name),
+            "file": file_name,
+        }
+        for file_name, _ in csv_dataframes
+    ]
+
+
+def _explain_vendor_choice(question_lower: str) -> Optional[tuple[str, list]]:
+    """Explain why a specific vendor was selected."""
+    previous_best = st.session_state.get("last_best_option")
+    if not previous_best or not any(term in question_lower for term in REASON_TERMS):
+        return None
+
+    answer = (
+        f"{previous_best['file']} was selected because it had the lowest total service cost "
+        f"for {previous_best['quantity']} units: {previous_best['total_cost']}."
+    )
+
+    return answer, []
+
+
+def _get_specific_rate(
+    question: str,
+    question_lower: str,
+    csv_dataframes: list,
+    answer_quantity: int,
+) -> tuple[str, list[dict]]:
+    """Get specific rate for requested service type."""
+    requested_rate = next(
+        (rate_name for rate_name in SERVICE_RATE_NAMES if rate_name in question_lower),
+        None,
+    )
+
+    if not requested_rate:
+        return None, []
+
+    vendor_matches = find_vendor_matches(question, csv_dataframes)
+    selected_dataframes = vendor_matches or csv_dataframes
+    table_rows = []
+
+    for file_name, df in selected_dataframes:
+        row = get_shipment_category(df, answer_quantity)
+        rate_value = get_rate_value(row, requested_rate)
+
+        if rate_value is None:
+            raise KeyError(f"{requested_rate}_rate")
+
+        table_rows.append(
+            {
+                "vendor": get_vendor_name(file_name),
+                "shipment_category": row.get("shipment_category", "N/A"),
+                f"{requested_rate}_rate": rate_value,
+            }
+        )
+
+    if vendor_matches:
+        answer = (
+            f"The {requested_rate} cost for {answer_quantity} units is shown below "
+            f"for the matched vendor."
+        )
+    elif "vendor" in question_lower:
+        answer = (
+            "I could not find that specific vendor in the uploaded CSVs. "
+            f"I do not see a matching vendor name or `vendor_id` value, so here are the {requested_rate} rates for all uploaded vendors."
+        )
+    else:
+        answer = (
+            f"Here are the {requested_rate} rates for {answer_quantity} units "
+            "from the uploaded vendors."
+        )
+
+    return answer, table_rows
+
+
+def _compare_factors(
+    question_lower: str,
+    csv_dataframes: list,
+    answer_quantity: int,
+) -> tuple[str, list[dict]]:
+    """Handle comparison factor questions."""
+    if not (
+        any(term in question_lower for term in COMPARISON_FACTOR_TERMS)
+        and any(term in question_lower for term in COMPARE_OPTION_TERMS)
+    ):
+        return None, []
+
+    table_rows = build_comparison_factor_rows(csv_dataframes, answer_quantity)
+
+    answer = (
+        f"For this comparison at {answer_quantity} units, I consider the matching shipment "
+        "category and these service-cost factors: packaging, sterilization, logistics, "
+        "quality, and warehousing. The total cost is calculated from those factor rates "
+        "for each uploaded vendor."
+    )
+
+    return answer, table_rows
+
+
+def _find_best_option(
+    question_lower: str,
+    csv_dataframes: list,
+    answer_quantity: int,
+) -> tuple[str, list[dict]]:
+    """Find best/cheapest option among vendors."""
+    if not any(term in question_lower for term in BEST_CHEAPEST_TERMS):
+        return None, []
+
+    costs = calculate_uploaded_costs(csv_dataframes, answer_quantity)
+    sorted_costs = sorted(costs, key=lambda item: item["total_cost"])
+    best_option = sorted_costs[0]
+
+    answer = (
+        f"The better option for {answer_quantity} units is **{best_option['file']}** "
+        f"with a total service cost of **{best_option['total_cost']}** "
+        f"in the **{best_option['shipment_category']}** shipment category."
+    )
+
+    st.session_state["last_best_option"] = {
+        **best_option,
+        "quantity": answer_quantity,
+    }
+
+    return answer, sorted_costs
+
+
+def build_structured_answer(
+    question: str,
+    csv_dataframes: list,
+    quantity: int,
+) -> tuple[str, list[dict]]:
+    """Build structured answer from CSV data."""
     answer_quantity = get_answer_quantity(question, quantity)
     question_lower = question.lower()
     table_rows = []
@@ -481,115 +515,46 @@ def build_structured_answer(question, csv_dataframes, quantity):
 
         return build_web_answer(question)
 
-    if any(term in question_lower for term in ["available vendor", "available vendors", "list vendor", "list vendors", "who is", "who are"]):
-        vendor_names = [get_vendor_name(file_name) for file_name, _ in csv_dataframes]
-        answer = "Available vendors are: " + ", ".join(vendor_names) + "."
+    if any(term in question_lower for term in AVAILABLE_VENDOR_TERMS):
+        return _list_available_vendors(csv_dataframes)
 
-        return answer, [
-            {
-                "vendor": get_vendor_name(file_name),
-                "file": file_name,
-            }
-            for file_name, _ in csv_dataframes
-        ]
+    reason_answer = _explain_vendor_choice(question_lower)
+    if reason_answer:
+        return reason_answer
 
-    previous_best = st.session_state.get("last_best_option")
-    if previous_best and any(term in question_lower for term in ["why", "reason"]):
-        answer = (
-            f"{previous_best['file']} was selected because it had the lowest total service cost "
-            f"for {previous_best['quantity']} units: {previous_best['total_cost']}."
-        )
+    rate_answer, rate_rows = _get_specific_rate(
+        question, question_lower, csv_dataframes, answer_quantity
+    )
+    if rate_answer:
+        return rate_answer, rate_rows
 
-        return answer, []
+    factor_answer, factor_rows = _compare_factors(
+        question_lower, csv_dataframes, answer_quantity
+    )
+    if factor_answer:
+        return factor_answer, factor_rows
 
-    requested_rate = next(
-        (rate_name for rate_name in SERVICE_RATE_NAMES if rate_name in question_lower),
-        None,
+    best_answer, best_rows = _find_best_option(
+        question_lower, csv_dataframes, answer_quantity
+    )
+    if best_answer:
+        return best_answer, best_rows
+
+    answer = (
+        "I can answer questions about available vendors, best option, total cost comparison, "
+        "and individual rates like packaging, sterilization, logistics, quality, or warehousing."
     )
 
-    if requested_rate:
-        vendor_matches = find_vendor_matches(question, csv_dataframes)
-        selected_dataframes = vendor_matches or csv_dataframes
-
-        for file_name, df in selected_dataframes:
-            row = get_shipment_category(df, answer_quantity)
-            rate_value = get_rate_value(row, requested_rate)
-
-            if rate_value is None:
-                raise KeyError(f"{requested_rate}_rate")
-
-            table_rows.append(
-                {
-                    "vendor": get_vendor_name(file_name),
-                    "shipment_category": row.get("shipment_category", "N/A"),
-                    f"{requested_rate}_rate": rate_value,
-                }
-            )
-
-        if vendor_matches:
-            answer = (
-                f"The {requested_rate} cost for {answer_quantity} units is shown below "
-                f"for the matched vendor."
-            )
-        elif "vendor" in question_lower:
-            answer = (
-                "I could not find that specific vendor in the uploaded CSVs. "
-                f"I do not see a matching vendor name or `vendor_id` value, so here are the {requested_rate} rates for all uploaded vendors."
-            )
-        else:
-            answer = (
-                f"Here are the {requested_rate} rates for {answer_quantity} units "
-                "from the uploaded vendors."
-            )
-
-        return answer, table_rows
-
-    asks_about_comparison_factors = (
-        any(term in question_lower for term in ["factor", "factors", "consider", "considered"])
-        and any(term in question_lower for term in ["compare", "comparison", "best", "better", "option"])
-    )
-
-    if asks_about_comparison_factors:
-        table_rows = build_comparison_factor_rows(csv_dataframes, answer_quantity)
-
-        answer = (
-            f"For this comparison at {answer_quantity} units, I consider the matching shipment "
-            "category and these service-cost factors: packaging, sterilization, logistics, "
-            "quality, and warehousing. The total cost is calculated from those factor rates "
-            "for each uploaded vendor."
-        )
-
-        return answer, table_rows
-
-    if any(term in question_lower for term in ["better", "best", "cheapest", "lowest", "option", "compare", "comparison"]):
-        costs = calculate_uploaded_costs(csv_dataframes, answer_quantity)
-        sorted_costs = sorted(costs, key=lambda item: item["total_cost"])
-        best_option = sorted_costs[0]
-
-        answer = (
-            f"The better option for {answer_quantity} units is **{best_option['file']}** "
-            f"with a total service cost of **{best_option['total_cost']}** "
-            f"in the **{best_option['shipment_category']}** shipment category."
-        )
-
-        st.session_state["last_best_option"] = {
-            **best_option,
-            "quantity": answer_quantity,
-        }
-
-        return answer, sorted_costs
-
-    else:
-        answer = (
-            "I can answer questions about available vendors, best option, total cost comparison, "
-            "and individual rates like packaging, sterilization, logistics, quality, or warehousing."
-        )
-
-        return answer, []
+    return answer, []
 
 
-def build_uploaded_file_rag_answer(question, csv_dataframes, rag_chunks, quantity):
-
+def build_uploaded_file_rag_answer(
+    question: str,
+    csv_dataframes: list,
+    rag_chunks: list,
+    quantity: int,
+) -> tuple[str, list[dict]]:
+    """Build answer using RAG pipeline."""
     table_rows = []
     structured_answer = None
 
@@ -610,6 +575,10 @@ def build_uploaded_file_rag_answer(question, csv_dataframes, rag_chunks, quantit
     return answer, table_rows
 
 
+# =============================================================================
+# STREAMLIT UI
+# =============================================================================
+
 st.set_page_config(
     page_title="Service Costing RAG",
     layout="wide"
@@ -625,6 +594,15 @@ if "chat_history" not in st.session_state:
 if "tavily_search_count" not in st.session_state:
     st.session_state["tavily_search_count"] = 0
 
+if "calculation_results" not in st.session_state:
+    st.session_state["calculation_results"] = []
+
+if "calculation_context" not in st.session_state:
+    st.session_state["calculation_context"] = None
+
+if "costing_engine_context_error" not in st.session_state:
+    st.session_state["costing_engine_context_error"] = None
+
 uploaded_files = st.file_uploader(
     "Upload CSV or PDF",
     type=["csv", "pdf"],
@@ -635,27 +613,22 @@ csv_dataframes = []
 rag_chunks = []
 
 if uploaded_files:
-
     st.success(
         f"Uploaded {len(uploaded_files)} file(s)"
     )
 
     for uploaded_file in uploaded_files:
-
         st.write(f"Uploaded: {uploaded_file.name}")
 
         if uploaded_file.name.lower().endswith(".csv"):
-
             df = pd.read_csv(uploaded_file)
             csv_dataframes.append((uploaded_file.name, df))
             rag_chunks.extend(dataframe_to_chunks(uploaded_file.name, df))
 
             st.subheader(f"CSV Preview: {uploaded_file.name}")
-
             st.dataframe(df)
 
         elif uploaded_file.name.lower().endswith(".pdf"):
-
             rag_chunks.extend(
                 pdf_to_chunks(uploaded_file.name, uploaded_file.getvalue())
             )
@@ -666,26 +639,55 @@ quantity = st.number_input(
     value=100
 )
 
-if st.button("Calculate Service Cost"):
+current_calculation_context = (
+    tuple(uploaded_file.name for uploaded_file in uploaded_files or []),
+    quantity,
+)
 
+if st.session_state["calculation_context"] != current_calculation_context:
+    st.session_state["calculation_results"] = []
+    st.session_state["calculation_context"] = current_calculation_context
+
+if csv_dataframes:
+    try:
+        rag_chunks.extend(build_costing_engine_chunks(csv_dataframes, quantity))
+        st.session_state["costing_engine_context_error"] = None
+    except (KeyError, ValueError) as error:
+        st.session_state["costing_engine_context_error"] = str(error)
+
+if st.session_state["costing_engine_context_error"]:
+    st.warning(
+        "The uploaded files were parsed, but deterministic costing context could not be added "
+        f"before embeddings: {st.session_state['costing_engine_context_error']}"
+    )
+
+if st.button("Calculate Service Cost"):
     if not csv_dataframes:
+        st.session_state["calculation_results"] = []
         st.error(
             "Upload at least one CSV rate card before calculating. PDF uploads are shown, but PDF costing extraction is not implemented yet."
         )
     else:
         try:
-            for result in calculate_uploaded_costs(csv_dataframes, quantity):
-                st.success(
-                    f"{result['file']}: Total service cost for {quantity} units is {result['total_cost']}"
-                )
+            st.session_state["calculation_results"] = calculate_uploaded_costs(
+                csv_dataframes,
+                quantity,
+            )
         except KeyError as error:
+            st.session_state["calculation_results"] = []
             st.error(
                 f"Missing required column {error}."
             )
         except ValueError as error:
+            st.session_state["calculation_results"] = []
             st.error(
                 str(error)
             )
+
+for result in st.session_state["calculation_results"]:
+    st.success(
+        f"{result['file']}: Total service cost for {quantity} units is {result['total_cost']}"
+    )
 
 st.subheader("RAG Chat")
 
@@ -696,7 +698,6 @@ for message in st.session_state["chat_history"]:
 question = st.chat_input("Ask about service costs, vendors, rates, or nearby suppliers")
 
 if question:
-
     st.session_state["chat_history"].append(
         {
             "role": "user",

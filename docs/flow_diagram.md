@@ -64,6 +64,7 @@ flowchart TB
     VS2 --> VS3
     VS3 --> AG2
     AG2 --> AG4
+    AG4 --> CE1
 
     AG1 --> CE1
     CE1 --> CE2
@@ -72,7 +73,6 @@ flowchart TB
 
     CE4 --> UI4
     AG3 --> UI4
-    AG4 --> UI4
     UI2 --> CE3
 ```
 
@@ -98,18 +98,17 @@ flowchart TD
     D -->|Yes| J[Structured CSV Answer]
     D -->|No| K{RAG Chunks<br/>Available?}
 
-    J --> L[Calculate Costs from CSV]
-    L --> M[Compare Vendors]
-    M --> N[Build Comparison Table]
-    N --> End
-
     K -->|No| O[Upload CSV/PDF first]
     O --> End
 
     K -->|Yes| P[Retrieve Context<br/>via FAISS]
     P --> Q[Build RAG Chain<br/>LangChain QA]
-    Q --> R[LLM Answer<br/>Gemini/OpenAI]
-    R --> End
+    Q --> R[LLM Context Understanding<br/>MiniMax M2.5]
+    R --> J
+    J --> L[Costing Engine<br/>Calculate Costs]
+    L --> M[Compare Vendors]
+    M --> N[Build Comparison Table]
+    N --> End
 ```
 
 ## Data Flow - File Upload

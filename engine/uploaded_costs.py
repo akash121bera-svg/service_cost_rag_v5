@@ -198,3 +198,51 @@ def build_comparison_factor_rows(csv_dataframes, quantity):
         table_rows.append(table_row)
 
     return table_rows
+
+
+def build_costing_engine_chunks(csv_dataframes, quantity):
+    """
+    Build deterministic costing chunks for RAG context.
+
+    These chunks let the vector store index calculated totals and factor rates
+    after document processing and before embedding generation.
+    """
+    table_rows = build_comparison_factor_rows(csv_dataframes, quantity)
+    chunks = []
+
+    for row in table_rows:
+        rate_lines = []
+
+        for rate_name in SERVICE_RATE_NAMES:
+            rate_key = f"{rate_name}_rate"
+
+            if rate_key in row:
+                rate_lines.append(f"{rate_key}: {row[rate_key]}")
+
+        chunks.append(
+            "Source: deterministic costing engine\n"
+            f"Vendor: {row['vendor']}\n"
+            f"Source file: {row['file']}\n"
+            f"Quantity: {quantity}\n"
+            f"Shipment category: {row['shipment_category']}\n"
+            + "\n".join(rate_lines)
+            + f"\nTotal service cost: {row['total_cost']}"
+        )
+
+    if table_rows:
+        sorted_rows = sorted(table_rows, key=lambda item: item["total_cost"])
+        best_row = sorted_rows[0]
+        comparison_lines = "\n".join(
+            f"{row['vendor']} ({row['file']}): {row['total_cost']}"
+            for row in sorted_rows
+        )
+        chunks.append(
+            "Source: deterministic costing engine comparison\n"
+            f"Quantity: {quantity}\n"
+            f"Best option: {best_row['vendor']} ({best_row['file']})\n"
+            f"Lowest total service cost: {best_row['total_cost']}\n"
+            "Vendor totals sorted from lowest to highest:\n"
+            f"{comparison_lines}"
+        )
+
+    return chunks

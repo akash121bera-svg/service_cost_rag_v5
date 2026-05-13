@@ -13,11 +13,34 @@ Usage:
 import os
 
 import fitz
-from langchainhub import Client as Hub
-from langchain_classic.chains import RetrievalQA
+from langchain_core.prompts import PromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_classic.chains import LLMChain
+
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from rag.vector_store import create_vector_store
+
+SERVICE_COST_PROMPT = PromptTemplate.from_template("""
+You are a service costing assistant. Use the context to answer questions about vendors, rates, pricing, and comparisons.
+
+Chat History:
+{chat_history}
+
+Context:
+{context}
+
+Deterministic Calculation (if available):
+{structured_answer}
+
+Original Question (for follow-up expansion):
+{original_question}
+
+Rephrased Question:
+{rephrased_question}
+
+Answer the rephrased question based on the context, chat history, and deterministic calculation. Make sure to reference the original question context when answering follow-up questions about quantity changes, comparisons, or vendor recommendations.
+""")
 
 
 def get_llm():
@@ -110,33 +133,23 @@ def pdf_to_chunks(file_name, file_bytes):
 
 def build_rag_chain(chunks):
     """
-    Build a LangChain RetrievalQA chain for answering questions.
+    Build a LangChain LLMChain for answering questions.
     
     Args:
         chunks: List of text context chunks
     
     Returns:
-        Tuple of (qa_chain, vector_store)
+        Tuple of (chain, vector_store)
     """
     vector_store = create_vector_store(chunks)
     llm = get_llm()
     
-    # Use LangChain's standard RAG prompt
-    hub = Hub()
-    prompt = hub.pull("rlm/rag-prompt")
+    chain = LLMChain(llm=llm, prompt=SERVICE_COST_PROMPT, output_parser=StrOutputParser())
     
-    qa_chain = RetrievalQA.from_chain_type(
-        llm=llm,
-        chain_type="stuff",
-        retriever=vector_store.as_retriever(),
-        chain_type_kwargs={"prompt": prompt},
-        output_key="result",
-    )
-    
-    return qa_chain, vector_store
+    return chain, vector_store
 
 
-def build_gemini_rag_answer(question, context_chunks, quantity, structured_answer=None):
+def build_gemini_rag_answer(question, context_chunks, quantity, structured_answer=None, chat_history=None):
     """
     Generate an answer using RAG with the configured LLM.
     
@@ -145,6 +158,7 @@ def build_gemini_rag_answer(question, context_chunks, quantity, structured_answe
         context_chunks: Retrieved context chunks from uploaded files
         quantity: Product quantity for costing
         structured_answer: Optional deterministic calculation result
+        chat_history: Optional list of previous messages for follow-up context
     
     Returns:
         Generated answer string
@@ -152,36 +166,59 @@ def build_gemini_rag_answer(question, context_chunks, quantity, structured_answe
     if not context_chunks:
         return "I could not retrieve relevant context from the uploaded files."
     
-    # Build vector store and QA chain
     vector_store = create_vector_store(context_chunks)
+    docs = vector_store.similarity_search(question, k=5)
+    context = "\n\n".join(doc.page_content for doc in docs)
+    
     llm = get_llm()
-    hub = Hub()
-    prompt = hub.pull("rlm/rag-prompt")
+    chain = LLMChain(llm=llm, prompt=SERVICE_COST_PROMPT, output_parser=StrOutputParser())
     
-    qa_chain = RetrievalQA.from_chain_type(
-        llm=llm,
-        chain_type="stuff",
-        retriever=vector_store.as_retriever(),
-        chain_type_kwargs={"prompt": prompt},
-        output_key="result",
-    )
+    history_str = ""
+    if chat_history:
+        for msg in chat_history:
+            if msg["role"] == "user":
+                history_str += f"User: {msg['content']}\n"
+            else:
+                history_str += f"Assistant: {msg['content']}\n"
     
-    # Include deterministic calculation context if available
+    is_follow_up = chat_history and len(chat_history) > 0
+    
+    if is_follow_up:
+        rephrase_prompt = f"""Based on the chat history, rephrase this follow-up question to be a complete, self-contained question.
+
+Chat History:
+{history_str}
+
+Follow-up Question: {question}
+
+Rephrased Question (make it complete and self-contained):"""
+        
+        try:
+            rephrase_chain = LLMChain(llm=llm, prompt=PromptTemplate.from_template("{question}"), output_parser=StrOutputParser())
+            rephrased_question = rephrase_chain.invoke({"question": rephrase_prompt})
+            rephrased_question = rephrased_question.get("text", rephrased_question) if isinstance(rephrased_question, dict) else rephrased_question
+        except:
+            rephrased_question = question
+    else:
+        rephrased_question = question
+    
+    original_question = chat_history[-1]["content"] if chat_history and chat_history[-1]["role"] == "user" else question
+    
     context_info = structured_answer or "No deterministic calculation was required."
-    enhanced_question = f"""
-Question: {question}
-
-Quantity: {quantity}
-
-Deterministic calculation context: {context_info}
-
-Provide a concise answer based on the retrieved context.
-If the answer is not in the context, say what is missing.
-"""
+    
+    input_dict = {
+        "question": question,
+        "original_question": original_question,
+        "rephrased_question": rephrased_question,
+        "context": context,
+        "quantity": quantity,
+        "chat_history": history_str or "No previous conversation.",
+        "structured_answer": context_info,
+    }
     
     try:
-        result = qa_chain.invoke(enhanced_question)
-        return result.get("result", result)
+        result = chain.invoke(input_dict)
+        return result.get("text", result) if isinstance(result, dict) else result
     except Exception as error:
         return f"Error generating answer: {error}"
 
@@ -205,3 +242,36 @@ def retrieve_uploaded_context(question, chunks, top_k=3):
     docs = vector_store.similarity_search(question, k=top_k)
     
     return [doc.page_content for doc in docs]
+
+
+def build_uploaded_file_rag_answer(
+    question: str,
+    csv_dataframes: list,
+    rag_chunks: list,
+    quantity: int,
+    structured_answer: str = None,
+) -> tuple[str, list[dict]]:
+    """
+    Build answer using RAG pipeline with optional structured answer fallback.
+    
+    Args:
+        question: User question
+        csv_dataframes: List of (filename, dataframe) tuples
+        rag_chunks: List of text chunks from uploaded files
+        quantity: Product quantity for costing
+        structured_answer: Pre-calculated deterministic result
+    
+    Returns:
+        Tuple of (answer, table_rows)
+    """
+    table_rows = []
+    
+    context_chunks = retrieve_uploaded_context(question, rag_chunks)
+    answer = build_gemini_rag_answer(
+        question,
+        context_chunks,
+        quantity,
+        structured_answer=structured_answer,
+    )
+    
+    return answer, table_rows
